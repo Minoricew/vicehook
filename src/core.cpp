@@ -2396,8 +2396,14 @@ DWORD WINAPI start(void*) {
     overlayStart();
     consoleStart();
     scriptRegister(g_self, wheelItemsMain);
+    char shadowEnv[16] = {};
+    const DWORD shadowEnvLen = GetEnvironmentVariableA("VCHOOK_USE_SHADOWROOT", shadowEnv, sizeof(shadowEnv));
+    const bool useShadow = !(shadowEnvLen > 0 && shadowEnvLen < sizeof(shadowEnv) &&
+                             (!strcmp(shadowEnv, "0") || !_stricmp(shadowEnv, "false") || !_stricmp(shadowEnv, "off")));
     wchar_t temp[MAX_PATH];
-    if (GetTempPathW(MAX_PATH, temp)) {
+    if (!useShadow) {
+        vhLog("VCHOOK_USE_SHADOWROOT=0: shadow copies disabled, plugins load in place from %s", utf8(g_dir).c_str());
+    } else if (GetTempPathW(MAX_PATH, temp)) {
         g_shadowRoot = std::wstring(temp) + L"ViceHook";
         hookModuleNames();
         if (!g_shadowRoot.empty()) sweepShadows();

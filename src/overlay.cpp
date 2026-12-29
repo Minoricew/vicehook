@@ -1492,13 +1492,95 @@ HFONT softFont(Soft& s, int px, int font = 0) {
     return made;
 }
 
+enum class ForceMode { Auto, Direct2D, Software, Window };
+
+ForceMode envOverlayMode() {
+    static const ForceMode m = [] {
+        char buf[64] = {};
+        if (!GetEnvironmentVariableA("VCHOOK_OVERLAY_MODE", buf, sizeof(buf))) return ForceMode::Auto;
+        if (!_stricmp(buf, "direct2d") || !_stricmp(buf, "d2d")) return ForceMode::Direct2D;
+        if (!_stricmp(buf, "software") || !_stricmp(buf, "soft")) return ForceMode::Software;
+        if (!_stricmp(buf, "window") || !_stricmp(buf, "standalone")) return ForceMode::Window;
+        return ForceMode::Auto;
+    }();
+    return m;
+}
+
+bool envOverlayExport() {
+    static const bool on = [] {
+        char buf[16] = {};
+        return GetEnvironmentVariableA("VCHOOK_OVERLAY_EXPORT", buf, sizeof(buf)) > 0 &&
+               (buf[0] == '1' || !_stricmp(buf, "true"));
+    }();
+    return on;
+}
+
+std::wstring envOverlayExportPath() {
+    wchar_t buf[MAX_PATH * 2] = {};
+    if (GetEnvironmentVariableW(L"VCHOOK_OVERLAY_EXPORT_PATH", buf, MAX_PATH * 2) > 0 && buf[0]) return buf;
+    return vhDir() + L"\\ViceOverlay.png";
+}
+
+uint64_t glyph5x7(wchar_t wc) {
+    static const uint64_t k[95] = {
+        0x0000000000ULL, 0x00005F0000ULL, 0x0007000700ULL, 0x147F147F14ULL, 0x242A7F2A12ULL, 0x2313086462ULL,
+        0x3649552250ULL, 0x0005030000ULL, 0x001C224100ULL, 0x0041221C00ULL, 0x14083E0814ULL, 0x08083E0808ULL,
+        0x0050300000ULL, 0x0808080808ULL, 0x0060600000ULL, 0x2010080402ULL, 0x3E5149453EULL, 0x00427F4000ULL,
+        0x4261514946ULL, 0x2141454B31ULL, 0x1814127F10ULL, 0x2745454539ULL, 0x3C4A494930ULL, 0x0171090503ULL,
+        0x3649494936ULL, 0x064949291EULL, 0x0036360000ULL, 0x0056360000ULL, 0x0814224100ULL, 0x1414141414ULL,
+        0x0041221408ULL, 0x0201510906ULL, 0x324979413EULL, 0x7E1111117EULL, 0x7F49494936ULL, 0x3E41414122ULL,
+        0x7F4141221CULL, 0x7F49494941ULL, 0x7F09090901ULL, 0x3E4149497AULL, 0x7F0808087FULL, 0x00417F4100ULL,
+        0x2040413F01ULL, 0x7F08142241ULL, 0x7F40404040ULL, 0x7F020C027FULL, 0x7F0408107FULL, 0x3E4141413EULL,
+        0x7F09090906ULL, 0x3E4151215EULL, 0x7F09192946ULL, 0x4649494931ULL, 0x01017F0101ULL, 0x3F4040403FULL,
+        0x1F2040201FULL, 0x3F4038403FULL, 0x6314081463ULL, 0x0708700807ULL, 0x6151494543ULL, 0x007F414100ULL,
+        0x0204081020ULL, 0x0041417F00ULL, 0x0402010204ULL, 0x4040404040ULL, 0x0001020400ULL, 0x2054545478ULL,
+        0x7F48444438ULL, 0x3844444420ULL, 0x384444487FULL, 0x3854545418ULL, 0x087E090102ULL, 0x0C5252523EULL,
+        0x7F08040478ULL, 0x00447D4000ULL, 0x2040443D00ULL, 0x7F10284400ULL, 0x00417F4000ULL, 0x7C04180478ULL,
+        0x7C08040478ULL, 0x3844444438ULL, 0x7C14141408ULL, 0x081414187CULL, 0x7C08040408ULL, 0x4854545420ULL,
+        0x043F444020ULL, 0x3C4040207CULL, 0x1C2040201CULL, 0x3C4030403CULL, 0x4428102844ULL, 0x0C5050503CULL,
+        0x4464544C44ULL, 0x0008364100ULL, 0x00007F0000ULL, 0x0041360800ULL, 0x1008081008ULL,
+    };
+    return (wc >= 32 && wc <= 126) ? k[wc - 32] : k['?' - 32];
+}
+
+void fallbackExtent(const std::wstring& str, int px, SIZE* ext) {
+    const int scale = std::max(1, (px + 4) / 8);
+    ext->cx = static_cast<LONG>(str.size()) * 6 * scale;
+    ext->cy = 8 * scale;
+}
+
+void fallbackRaster(uint32_t* dst, int stride, int maxW, int maxH, const std::wstring& str, int px) {
+    const int scale = std::max(1, (px + 4) / 8);
+    int curX = 2;
+    for (wchar_t wc : str) {
+        const uint64_t g = glyph5x7(wc);
+        for (int col = 0; col < 5; ++col) {
+            const uint8_t bits = (g >> ((4 - col) * 8)) & 0x7F;
+            if (!bits) continue;
+            for (int row = 0; row < 7; ++row) {
+                if (!(bits & (1 << row))) continue;
+                for (int sy = 0; sy < scale; ++sy) {
+                    const int py = 2 + row * scale + sy;
+                    if (py < 0 || py >= maxH) continue;
+                    for (int sx = 0; sx < scale; ++sx) {
+                        const int pxX = curX + col * scale + sx;
+                        if (pxX >= 0 && pxX < maxW) dst[static_cast<size_t>(py) * stride + pxX] = 0xFFFFFFFFu;
+                    }
+                }
+            }
+        }
+        curX += 6 * scale;
+    }
+}
+
 // A text item's box in window pixels: top left in *x, *y, size in *ext (2 px around the glyphs for their
 // antialiasing). Leaves its font selected in s.dc. False for none.
 bool softTextBox(Soft& s, const Item& it, int* x, int* y, SIZE* ext) {
     if (it.str.empty()) return false;
     const int px = static_cast<int>(textPx(it.h, s.fh) + 0.5f);
     SelectObject(s.dc, softFont(s, px, it.font));
-    if (!GetTextExtentPoint32W(s.dc, it.str.c_str(), static_cast<int>(it.str.size()), ext)) return false;
+    if (!GetTextExtentPoint32W(s.dc, it.str.c_str(), static_cast<int>(it.str.size()), ext) || ext->cx <= 0 || ext->cy <= 0)
+        fallbackExtent(it.str, px, ext);
     int x0 = static_cast<int>(it.x * s.fw + 0.5f) - 2;
     if (it.align == 1) x0 -= ext->cx / 2;
     else if (it.align == 2) x0 -= ext->cx;
@@ -1523,7 +1605,8 @@ TextSize textSizePx(const std::wstring& str, float size, int h, bool soft, int f
         if (!gdi.dc) gdi.dc = CreateCompatibleDC(nullptr);
         SIZE ext{};
         SelectObject(gdi.dc, softFont(gdi, static_cast<int>(textPx(size, h) + 0.5f), font));
-        if (!GetTextExtentPoint32W(gdi.dc, str.c_str(), static_cast<int>(str.size()), &ext)) return {};
+        if (!GetTextExtentPoint32W(gdi.dc, str.c_str(), static_cast<int>(str.size()), &ext) || ext.cx <= 0 || ext.cy <= 0)
+            fallbackExtent(str, static_cast<int>(textPx(size, h) + 0.5f), &ext);
         return {static_cast<float>(ext.cx), static_cast<float>(ext.cy)};
     }
     if (!dw && FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
@@ -1566,6 +1649,11 @@ void softText(Soft& s, const Item& it) {
     SetTextColor(s.dc, RGB(255, 255, 255));
     TextOutW(s.dc, 2, 2, it.str.c_str(), static_cast<int>(it.str.size()));
     GdiFlush();
+    bool hasInk = false;
+    for (int y = 0; y < th && !hasInk; y++)
+        for (int x = 0; x < tw; x++)
+            if (s.scratchPx[static_cast<size_t>(y) * s.sw + x] & 0xFFFFFF) { hasInk = true; break; }
+    if (!hasInk) fallbackRaster(s.scratchPx, s.sw, tw, th, it.str, static_cast<int>(textPx(it.h, s.fh) + 0.5f));
     const int x0 = tx - s.ox, y0 = ty - s.oy;
     for (int y = 0; y < th; y++) {
         const int dy = y0 + y;
@@ -1799,7 +1887,8 @@ void softGradient(Soft& s, const Item& it) {
 
 void softPaint(Soft& s, IWICImagingFactory* wic, const std::vector<Item>& items) {
     const size_t n = static_cast<size_t>(s.w) * s.h;
-    std::fill_n(s.px, n, 0u);
+    const uint32_t bg = (envOverlayMode() == ForceMode::Window) ? 0xFF141820u : 0u;
+    std::fill_n(s.px, n, bg);
     // A mask paints what is inside it onto a cleared picture, kept here with the picture from before it; its endMask
     // scales that by the grid and puts it over the picture from before. A refused beginMask's marker keeps nothing.
     // A clip keeps a copy of the picture at its clipBegin; its clipEnd puts back every pixel outside its rectangle.
@@ -2111,6 +2200,13 @@ bool wineX11() {
 // No owner on Windows (see the top of this file): an owner on another thread attaches the two threads' input. Under
 // Wine's X11 driver, owning it to the game window sets WM_TRANSIENT_FOR so it stays above borderless fullscreen.
 HWND makeOverlay(HINSTANCE inst, HWND owner) {
+    if (envOverlayMode() == ForceMode::Window) {
+        const DWORD ex = WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        const DWORD st = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        HWND w = CreateWindowExW(ex, L"ViceHookOverlay", L"ViceHook Overlay", st, 40, 40, 520, 720, nullptr, nullptr, inst, nullptr);
+        if (!w) vhLog("overlay: could not create standalone window (error %lu)", static_cast<unsigned long>(GetLastError()));
+        return w;
+    }
     const DWORD ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
     HWND w = CreateWindowExW(ex, L"ViceHookOverlay", L"ViceHook", WS_POPUP, 0, 0, 1, 1, owner, nullptr, inst, nullptr);
     if (!w) vhLog("overlay: could not create the window (error %lu)", static_cast<unsigned long>(GetLastError()));
@@ -2256,8 +2352,9 @@ bool canExcludeFromCapture() {
     return yes;
 }
 
-void saveSnapshot(IWICImagingFactory* wic, void* bits, int w, int h, POINT at) {
-    std::wstring path = vhDir() + L"\\ViceOverlay.png";
+void saveSnapshot(IWICImagingFactory* wic, void* bits, int w, int h, POINT at, bool quiet = false) {
+    std::wstring path = envOverlayExportPath();
+    std::wstring tmp = path + L".tmp";
     IWICBitmap* bmp = nullptr;
     IWICStream* stream = nullptr;
     IWICBitmapEncoder* enc = nullptr;
@@ -2266,7 +2363,7 @@ void saveSnapshot(IWICImagingFactory* wic, void* bits, int w, int h, POINT at) {
     bool ok = wic && bits &&
               SUCCEEDED(wic->CreateBitmapFromMemory(w, h, GUID_WICPixelFormat32bppPBGRA, w * 4, w * h * 4,
                                                     static_cast<BYTE*>(bits), &bmp)) &&
-              SUCCEEDED(wic->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
+              SUCCEEDED(wic->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename(tmp.c_str(), GENERIC_WRITE)) &&
               SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) &&
               SUCCEEDED(enc->Initialize(stream, WICBitmapEncoderNoCache)) && SUCCEEDED(enc->CreateNewFrame(&frame, nullptr)) &&
               SUCCEEDED(frame->Initialize(nullptr)) && SUCCEEDED(frame->SetSize(w, h)) &&
@@ -2275,8 +2372,14 @@ void saveSnapshot(IWICImagingFactory* wic, void* bits, int w, int h, POINT at) {
     for (IUnknown* u : {static_cast<IUnknown*>(frame), static_cast<IUnknown*>(enc), static_cast<IUnknown*>(stream),
                         static_cast<IUnknown*>(bmp)})
         if (u) u->Release();
-    if (ok) vhLog("overlay: saved ViceOverlay.png, %dx%d at %ld,%ld in the game window", w, h, at.x, at.y);
-    else vhLog("overlay: ViceOverlay.png not saved");
+    if (ok && !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        CopyFileW(tmp.c_str(), path.c_str(), FALSE);
+        DeleteFileW(tmp.c_str());
+    }
+    if (!quiet) {
+        if (ok) vhLog("overlay: saved %ls, %dx%d at %ld,%ld in the game window", path.c_str(), w, h, at.x, at.y);
+        else vhLog("overlay: %ls not saved", path.c_str());
+    }
 }
 
 // ---- B14: the phone's screen. A recorded layer (layerBegin to layerEnd), painted as a 512 x 1024 picture of its own with the
@@ -2337,7 +2440,11 @@ DWORD WINAPI overlayThread(void*) {
                                               D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
                                               96.f, 96.f);
     ID2D1DCRenderTarget* rt = nullptr;
-    const bool noD3D10 = !soft && !dxgiCanMakeD3D10Device();
+    const ForceMode forceMode = envOverlayMode();
+    const bool standaloneWin = (forceMode == ForceMode::Window);
+    const bool autoExport = envOverlayExport();
+    if (forceMode == ForceMode::Software || forceMode == ForceMode::Window) soft = true;
+    const bool noD3D10 = !soft && forceMode != ForceMode::Direct2D && !dxgiCanMakeD3D10Device();
     if (!soft && !noD3D10 && FAILED(d2d->CreateDCRenderTarget(&props, &rt))) {
         rt = nullptr;
         props.type = D2D1_RENDER_TARGET_TYPE_DEFAULT;
@@ -2418,9 +2525,12 @@ DWORD WINAPI overlayThread(void*) {
         HWND paintOn = want;
         // In the game's frame (in_frame=1) the picture goes in whichever window is in front: painted on the game window
         const bool inFrame = !items.empty() && frameInFrameNow();
-        if (!want && (snap || inFrame)) {
+        if (!want && !items.empty() && (snap || inFrame || autoExport || standaloneWin)) {
             HWND o = g_owner.load();
-            if (o && IsWindow(o) && !IsIconic(o)) paintOn = o;
+            if (o && IsWindow(o) && !IsIconic(o)) {
+                paintOn = o;
+                if (standaloneWin) want = o;
+            }
         }
         if (!want) {
             if (shown && !inFrameShown) ShowWindow(overlay, SW_HIDE);
@@ -2616,7 +2726,8 @@ DWORD WINAPI overlayThread(void*) {
             }
         }
 
-        if (g_snapAsked.exchange(false)) saveSnapshot(wic, dibBits, bw, bh, POINT{box.left, box.top});
+        const bool didSnap = g_snapAsked.exchange(false);
+        if (didSnap || autoExport) saveSnapshot(wic, dibBits, bw, bh, POINT{box.left, box.top}, !didSnap);
         if (!want && !inFrame) continue;  // painted for the snapshot only: the game can't be seen
         if (inFrame) {  // into the game's frame: the window stays hidden
             framePicture(static_cast<uint32_t*>(dibBits), bw, bh, box, w, h);
@@ -2647,22 +2758,32 @@ DWORD WINAPI overlayThread(void*) {
             again = true;
         }
         BOOL ok = FALSE;
-        if (part && partialOk) {
-            // Windows copies only the changed part into the window's picture.
-            UPDATELAYEREDWINDOWINFO u{sizeof(u), nullptr, &dst, &size, mem, &src, 0, &blend, ULW_ALPHA, &r};
-            ok = UpdateLayeredWindowIndirect(overlay, &u);
-            if (!ok) {
-                const DWORD err = GetLastError();
-                // Off for good only if a whole-window update works where it didn't (a window being destroyed fails both).
-                if (UpdateLayeredWindow(overlay, nullptr, &dst, &size, mem, &src, 0, &blend, ULW_ALPHA)) {
-                    ok = TRUE;
-                    partialOk = false;
-                    vhLog("overlay: Windows refused a part-window update (error %lu): whole-window updates from now on",
-                          static_cast<unsigned long>(err));
+        if (standaloneWin) {
+            RECT wr{0, 0, bw, bh};
+            AdjustWindowRectEx(&wr, static_cast<DWORD>(GetWindowLongPtrW(overlay, GWL_STYLE)), FALSE,
+                               static_cast<DWORD>(GetWindowLongPtrW(overlay, GWL_EXSTYLE)));
+            SetWindowPos(overlay, HWND_TOPMOST, 0, 0, wr.right - wr.left, wr.bottom - wr.top, SWP_NOMOVE | SWP_NOACTIVATE);
+            if (HDC winDc = GetDC(overlay)) {
+                ok = BitBlt(winDc, 0, 0, bw, bh, mem, 0, 0, SRCCOPY);
+                ReleaseDC(overlay, winDc);
+            }
+        } else {
+            if (part && partialOk) {
+                UPDATELAYEREDWINDOWINFO u{sizeof(u), nullptr, &dst, &size, mem, &src, 0, &blend, ULW_ALPHA, &r};
+                ok = UpdateLayeredWindowIndirect(overlay, &u);
+                if (!ok) {
+                    const DWORD err = GetLastError();
+                    if (UpdateLayeredWindow(overlay, nullptr, &dst, &size, mem, &src, 0, &blend, ULW_ALPHA)) {
+                        ok = TRUE;
+                        partialOk = false;
+                        vhLog("overlay: Windows refused a part-window update (error %lu): whole-window updates from now on",
+                              static_cast<unsigned long>(err));
+                    }
                 }
             }
+            if (!ok) ok = UpdateLayeredWindow(overlay, nullptr, &dst, &size, mem, &src, 0, &blend, ULW_ALPHA);
+            if (!ok && autoExport) ok = TRUE;
         }
-        if (!ok) ok = UpdateLayeredWindow(overlay, nullptr, &dst, &size, mem, &src, 0, &blend, ULW_ALPHA);
         if (!ok) {
             failures++;
             if (failures <= 10)

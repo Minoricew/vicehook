@@ -5,7 +5,7 @@
 #define VICEHOOK_BUILDING
 #include <windows.h>
 #include <d3d12.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <wincodec.h>
 
 #include <cstdarg>
@@ -381,6 +381,75 @@ int main() {
     sc->Present(0, 0);
     finish();
     expect(g_calls == 6, "an unregistered callback isn't called");
+
+    {  // A 10-bit back buffer (a game in HDR): Direct2D can't draw on it, so a pass of ViceHook's own draws the picture
+        expect(SUCCEEDED(sc->ResizeBuffers(0, 64, 64, DXGI_FORMAT_R10G10B10A2_UNORM, 0)), "ResizeBuffers to a 10-bit back buffer");
+        bool screenHdr = true;  // asked here too, so that a wrong choice of colours fails; can't say: in HDR, as in the pass
+        {
+            IDXGIOutput* o = nullptr;
+            IDXGIOutput6* o6 = nullptr;
+            DXGI_OUTPUT_DESC1 od{};
+            if (SUCCEEDED(sc->GetContainingOutput(&o)) && o && SUCCEEDED(o->QueryInterface(IID_PPV_ARGS(&o6))) && SUCCEEDED(o6->GetDesc1(&od)))
+                screenHdr = od.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            if (o6) o6->Release();
+            if (o) o->Release();
+        }
+        frameHdrNits(200);
+        const int clears = presentRegister(red, nullptr);  // the frame under it: red, whatever the buffer held
+        framePicture(green.data(), 16, 16, RECT{8, 8, 24, 24}, 64, 64);
+        for (int n = 0; n < 3; n++) {  // the first frame takes the picture up, the next ones draw the texture as it is
+            i = sc->GetCurrentBackBufferIndex();
+            sc->Present(0, 0);
+            finish();
+        }
+        px = readBack(sc, i, 64, 64);
+        const uint32_t in = px[16 * 64 + 16], edge = px[23 * 64 + 23], out = px[40 * 64 + 40], out2 = px[24 * 64 + 24];
+        const unsigned r = in & 1023, g = (in >> 10) & 1023, b = (in >> 20) & 1023;
+        const auto isPq = [](uint32_t v) {  // green at 200 nits, BT.2020 PQ
+            const unsigned vr = v & 1023, vg = (v >> 10) & 1023, vb = (v >> 20) & 1023;
+            return v >> 30 == 3 && vg > 520 && vg < 640 && vr < vg && vb < vr;
+        };
+        printf("  10-bit, screen %s: inside r %u g %u b %u a %u, edge 0x%08X, outside 0x%08X 0x%08X\n", screenHdr ? "in HDR" : "not in HDR", r, g, b,
+               in >> 30, edge, out, out2);
+        const bool colour = screenHdr ? isPq(in) : in == 0xC00FFC00;  // not in HDR: the colour as it is
+        constexpr uint32_t kRed10 = 0xC00003FF;
+        expect(colour && edge == in && out == kRed10 && out2 == kRed10 && frameInFrameNow(),
+               "on a 10-bit back buffer the overlay's picture is drawn where it belongs, and the overlay stays in the frame");
+        for (const int hdr : {!screenHdr, screenHdr}) {  // both kinds of screen, whatever this PC has, and its own last
+            frameHdrScreen(hdr);
+            i = sc->GetCurrentBackBufferIndex();
+            sc->Present(0, 0);
+            finish();
+            const uint32_t v = readBack(sc, i, 64, 64)[16 * 64 + 16];
+            printf("  10-bit: screen %s HDR: inside 0x%08X\n", hdr ? "in" : "not in", v);
+            expect(hdr ? isPq(v) : v == 0xC00FFC00, hdr ? "on a screen in HDR the picture is BT.2020 PQ" : "on a screen not in HDR the picture keeps its colours");
+        }
+        frameHdrScreen(-1);
+        std::vector<uint32_t> half(16 * 16, 0x80008000);  // half-transparent green, premultiplied
+        framePicture(half.data(), 16, 16, RECT{8, 8, 24, 24}, 64, 64);
+        i = sc->GetCurrentBackBufferIndex();
+        sc->Present(0, 0);
+        finish();
+        px = readBack(sc, i, 64, 64);
+        const unsigned r2 = px[16 * 64 + 16] & 1023, g2 = (px[16 * 64 + 16] >> 10) & 1023;
+        printf("  10-bit: half-transparent over red r %u g %u, outside 0x%08X\n", r2, g2, px[40 * 64 + 40]);
+        expect(g2 + 8 > g / 2 && g2 < g / 2 + 8 && r2 + 8 > (r + 1023) / 2 && r2 < (r + 1023) / 2 + 8 && (px[40 * 64 + 40] & 1023) == 1023,
+               "and a half-transparent one is blended over the frame");
+        bool fresh = true;  // more new pictures than there are upload buffers: each frame shows its own, black or white
+        for (int n = 0; n < 10; n++) {
+            std::vector<uint32_t> flat(16 * 16, n % 2 ? 0xFFFFFFFF : 0xFF000000);
+            framePicture(flat.data(), 16, 16, RECT{8, 8, 24, 24}, 64, 64);
+            i = sc->GetCurrentBackBufferIndex();
+            sc->Present(0, 0);
+            finish();
+            px = readBack(sc, i, 64, 64);
+            const unsigned g3 = (px[16 * 64 + 16] >> 10) & 1023;
+            fresh = fresh && (n % 2 ? g3 > 520 : g3 < 8);
+        }
+        expect(fresh && frameInFrameNow(), "ten new pictures in a row: each frame shows its own, with the upload buffers used again");
+        presentUnregister(clears);
+        framePicture(nullptr, 0, 0, RECT{}, 0, 0);
+    }
 
     if (phoneScreenShow(0))
         expect(g_phoneOwner == kTestPlugin, "phoneScreenShow says which plugin the layer belongs to");
